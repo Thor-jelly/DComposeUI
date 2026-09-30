@@ -1,13 +1,15 @@
 package com.ddw.dcomposeui.widget
 
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.MutatePriority
+import androidx.compose.foundation.MutatorMutex
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -30,10 +32,9 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -54,6 +55,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.ddw.dcomposeui.theme.AppColors
 import com.ddw.dcomposeui.theme.AppComposeTheme
+import kotlinx.coroutines.launch
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -96,6 +99,45 @@ private val MaxDrag = 100.dp
 
 /** 拖拽阻尼系数：手指位移只有一半转成 offset，手感更「跟手带阻力」 */
 private const val DragResistance = 0.5f
+
+/**
+ * 类描述：DRefreshList 的拖动偏移量持有者。
+ * 用 Animatable 承载偏移值，并用 MutatorMutex 把「手势拖动」和「回弹/保持动画」串行化。
+ * 之所以要串行化：刷新结束后的收回动画要跑一段时间，这期间用户可能再次拖动，
+ * 若两者同时写同一个值，动画会逐帧覆盖手势写入的结果，表现为抖动或回跳。
+ * 手势用 UserInput 优先级抢占，可直接取消正在跑的动画，保证「手指永远赢」。
+ *
+ * 创建人：吴冬冬
+ *
+ * 创建时间：2026/08/30 16:35
+ */
+private class DragOffsetState {
+    private val animatable = Animatable(0f)
+    private val mutex = MutatorMutex()
+
+    /** 当前偏移量(px)：>0 头部露出，<0 尾部露出，=0 正常 */
+    val value: Float get() = animatable.value
+
+    /** 手势拖动写入，UserInput 优先级，会抢占并取消正在跑的动画 */
+    suspend fun snapTo(target: Float) {
+        mutex.mutate(MutatePriority.UserInput) { animatable.snapTo(target) }
+    }
+
+    /**
+     * 动画到目标偏移，普通优先级，可被手势抢占。
+     * @param onDelta 每帧的位移增量回调，供上拉加载收回时同步滚动列表抵消位移
+     */
+    suspend fun animateTo(target: Float, onDelta: ((Float) -> Unit)? = null) {
+        mutex.mutate {
+            var prev = animatable.value
+            animatable.animateTo(target) {
+                val delta = this.value - prev
+                prev = this.value
+                if (delta != 0f) onDelta?.invoke(delta)
+            }
+        }
+    }
+}
 
 /**
  * 组件描述：纯 Compose 的「下拉刷新 + 上拉加载」列表，仿 SmartRefresh ClassicsHeader/Footer 的拖动 + 文案效果。
@@ -141,19 +183,19 @@ fun DRefreshList(
     val triggerPx = with(density) { TriggerHeight.toPx() }
     val maxDragPx = with(density) { MaxDrag.toPx() }
 
-    // 核心状态：拖动偏移量(px)。>0 头部，<0 尾部，=0 正常。用 FloatState 减少装箱。
-    val offset = remember { mutableFloatStateOf(0f) }
+    // 核心状态：拖动偏移量(px)。>0 头部，<0 尾部，=0 正常。
+    val dragOffset = remember { DragOffsetState() }
+    // 手势回调不是挂起函数，写偏移量需要借协程转发
+    val scope = rememberCoroutineScope()
 
     // 上次刷新完成时间(毫秒)：初始为组件创建时刻；每次刷新结束时更新，供头部「上次更新」展示
     val lastRefreshTime = remember { mutableLongStateOf(System.currentTimeMillis()) }
-    // 记录上一帧的刷新状态，用于识别刷新「结束」的时刻(true→false)
-    val wasRefreshing = remember { mutableStateOf(false) }
     // 头部「上次更新 MM-dd HH:mm」文案(仅在时间变化时重新格式化)
     val lastUpdateText = remember(lastRefreshTime.longValue) {
         "上次更新 " + SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(lastRefreshTime.longValue))
     }
 
-    // connection 是 remember 出来的「长期对象」，只创建一次；
+    // connection 是 remember 出来的「长期对象」，跨重组复用；
     // 但它内部要用到 isRefreshing 等会变化的值，直接闭包捕获会「过期」（拿到旧值）。
     // 用 rememberUpdatedState 包一层：对象不变，但每次重组把最新值写进去，闭包里读的就是最新值。
     val curOnRefresh by rememberUpdatedState(onRefresh)
@@ -164,66 +206,74 @@ fun DRefreshList(
     val curEnableRefresh by rememberUpdatedState(enableRefresh)
     val curEnableLoadMore by rememberUpdatedState(enableLoadMore)
 
-    // 监听「刷新状态」：开始刷新→把头部定在指示器高度保持住；刷新结束→用动画收回 0。
-    // animate(初值, 目标值){ v,_ -> ... } 是挂起的补间动画，每帧回调把新值写回 offset。
+    // 监听「刷新状态」：开始刷新→把头部稳定在指示器高度；刷新结束→动画收回 0。
+    // 刷新开始时无条件回到 indicatorPx：手指可能拖到比指示器更远的位置(如 80px)就松手，
+    // 若不复位，刷新期间头部区域会一直被拉大。
     LaunchedEffect(isRefreshing) {
-        // 刷新结束(true→false)时记录本次更新时间，供头部「上次更新」展示
-        if (wasRefreshing.value && !isRefreshing) {
+        if (isRefreshing) {
+            dragOffset.animateTo(indicatorPx)
+        } else if (dragOffset.value > 0f) {
+            // 头部仍展开却已不在刷新，说明本次刷新刚结束，记录时间供「上次更新」展示
             lastRefreshTime.longValue = System.currentTimeMillis()
-        }
-        wasRefreshing.value = isRefreshing
-        if (isRefreshing && offset.floatValue <= 0f) {
-            animate(offset.floatValue, indicatorPx) { v, _ -> offset.floatValue = v }
-        } else if (!isRefreshing && offset.floatValue > 0f) {
-            animate(offset.floatValue, 0f) { v, _ -> offset.floatValue = v }
+            dragOffset.animateTo(0f)
         }
     }
-    // 监听「加载状态」：逻辑同上，只是方向相反（尾部是负方向）。
+    // 监听「加载状态」：逻辑同上，方向相反（尾部是负方向）。
     LaunchedEffect(isLoadingMore) {
-        if (isLoadingMore && offset.floatValue >= 0f) {
-            animate(offset.floatValue, -indicatorPx) { v, _ -> offset.floatValue = v }
-        } else if (!isLoadingMore && offset.floatValue < 0f) {
+        if (isLoadingMore) {
+            dragOffset.animateTo(-indicatorPx)
+        } else if (dragOffset.value < 0f) {
             // 加载完成：若只是把 offset 弹回 0，列表会整体「下移」回原位，
             // 刚加载出来的新数据仍停在屏幕外下方，用户会误以为没有更多数据。
             // 处理：回弹的每一帧让列表同步「向后滚动」相同距离，抵消这段下移，
             // 从而把新内容顶上来显示，明确告诉用户「后面还有数据」。
-            var prev = offset.floatValue
             listState.scroll {
-                animate(prev, 0f) { v, _ ->
-                    val delta = v - prev
-                    prev = v
-                    offset.floatValue = v
-                    if (delta != 0f) scrollBy(delta)
-                }
+                dragOffset.animateTo(0f) { delta -> scrollBy(delta) }
             }
         }
     }
 
     // 自定义嵌套滚动连接：拦截列表越界后的滚动，用来驱动 offset。
-    val connection = remember {
+    // key 带上三个 px 尺寸：系统字体缩放、折叠屏形态切换会改变 density，
+    // 不重建的话闭包里会一直用旧的阈值算触发条件。
+    val connection = remember(dragOffset, scope, indicatorPx, triggerPx, maxDragPx) {
         object : NestedScrollConnection {
+
+            /**
+             * 把手指位移按阻尼换算成目标偏移并夹取范围，只声明消费「真正生效」的那部分。
+             * 已经拖到上限时 applied 为 0，就不消费、把位移交还外层，
+             * 否则组件嵌在可滚动容器里时会把滚动事件吞掉，外层滚不动。
+             *
+             * @param resistance 阻尼系数，收回阶段传 1f 表示 1:1 跟手
+             */
+            private fun applyDrag(dy: Float, min: Float, max: Float, resistance: Float): Offset {
+                val cur = dragOffset.value
+                val target = (cur + dy * resistance).coerceIn(min, max)
+                val applied = target - cur
+                // 不足半像素视为无效，省掉一次协程调度
+                if (abs(applied) < 0.5f) return Offset.Zero
+                scope.launch { dragOffset.snapTo(target) }
+                // 换算回「手指位移」口径再上报，口径要和入参 dy 一致
+                return Offset(0f, applied / resistance)
+            }
 
             /**
              * 滑动「发生前」被调用。available = 本次手指想滚动的量（y 正=向下，负=向上）。
              * 作用：如果头/尾已经拉出来了(offset≠0)，反向滑动时「优先把它收回去」，
-             * 而不是让列表先滚。返回值 = 我们消费掉的量（列表拿不到这部分）。
+             * 而不是让列表先滚。收回阶段 1:1 跟手，不加阻尼。
              */
             override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
                 // 只处理手指拖动，惯性/程序滚动不处理
                 if (source != NestedScrollSource.UserInput) return Offset.Zero
                 val dy = available.y
-                val cur = offset.floatValue
+                val cur = dragOffset.value
                 // 头部已露出(cur>0) 且手指向上(dy<0)：先把头部往回收（收到 0 为止），刷新中不收
                 if (cur > 0f && dy < 0f && !curRefreshing) {
-                    val newVal = (cur + dy).coerceAtLeast(0f)
-                    offset.floatValue = newVal
-                    return Offset(0f, newVal - cur) // 消费掉的这段
+                    return applyDrag(dy, 0f, maxDragPx, 1f)
                 }
                 // 尾部已露出(cur<0) 且手指向下(dy>0)：先把尾部往回收，加载中不收
                 if (cur < 0f && dy > 0f && !curLoadingMore) {
-                    val newVal = (cur + dy).coerceAtMost(0f)
-                    offset.floatValue = newVal
-                    return Offset(0f, newVal - cur)
+                    return applyDrag(dy, -maxDragPx, 0f, 1f)
                 }
                 return Offset.Zero // 其余情况不消费，交给列表正常滚动
             }
@@ -231,7 +281,6 @@ fun DRefreshList(
             /**
              * 滑动「发生后」被调用。consumed=列表已消费的量，available=列表没消费完的「剩余量」。
              * 列表滚到顶还继续下拉，或滚到底还继续上拉，剩余量就会出现在这里——正好拿来拉头/尾。
-             * dy * 阻尼系数：让拖动比手指慢一半，手感更真实；coerce 限制在最大拖动范围内。
              */
             override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
                 if (source != NestedScrollSource.UserInput) return Offset.Zero
@@ -240,39 +289,41 @@ fun DRefreshList(
                 val dy = available.y
                 // 到顶后继续下拉(dy>0)：拉出头部
                 if (dy > 0f && curEnableRefresh) {
-                    offset.floatValue = (offset.floatValue + dy * DragResistance).coerceAtMost(maxDragPx)
-                    return Offset(0f, dy) // 声明这段剩余量我们用了
+                    return applyDrag(dy, 0f, maxDragPx, DragResistance)
                 }
                 // 到底后继续上拉(dy<0)：拉出尾部；没有更多数据时不再响应上拉(底部已常驻提示)
                 if (dy < 0f && curEnableLoadMore && !curNoMore) {
-                    offset.floatValue = (offset.floatValue + dy * DragResistance).coerceAtLeast(-maxDragPx)
-                    return Offset(0f, dy)
+                    return applyDrag(dy, -maxDragPx, 0f, DragResistance)
                 }
                 return Offset.Zero
             }
 
             /**
              * 松手时（惯性滑动开始前）被调用，是挂起函数。这里做「释放判定」：
-             *   头部拉过阈值 → 触发 onRefresh（之后由 LaunchedEffect(isRefreshing) 保持头部高度）
-             *   尾部拉过阈值 → 触发 onLoadMore
+             *   头部拉过阈值 → 触发 onRefresh，并先把偏移稳定到指示器高度
+             *   尾部拉过阈值 → 触发 onLoadMore，同上
              *   没过阈值   → 用动画把 offset 弹回 0
+             * 触发后仍主动收到指示器高度：业务若没及时把 isRefreshing 置 true，
+             * 偏移量也不会僵在手指松开的任意位置。
              * 只要当前有拖动偏移，就返回 available（把这段惯性速度「吃掉」），避免列表接着甩动。
              */
             override suspend fun onPreFling(available: Velocity): Velocity {
-                val cur = offset.floatValue
+                val cur = dragOffset.value
                 if (cur > 0f) {
                     if (cur >= triggerPx && curEnableRefresh && !curRefreshing) {
-                        curOnRefresh() // 触发刷新；保持动作交给 LaunchedEffect
+                        curOnRefresh()
+                        dragOffset.animateTo(indicatorPx)
                     } else {
-                        animate(cur, 0f) { v, _ -> offset.floatValue = v } // 没过阈值，弹回
+                        dragOffset.animateTo(0f) // 没过阈值，弹回
                     }
                     return available
                 }
                 if (cur < 0f) {
                     if (-cur >= triggerPx && curEnableLoadMore && !curNoMore && !curLoadingMore) {
                         curOnLoadMore()
+                        dragOffset.animateTo(-indicatorPx)
                     } else {
-                        animate(cur, 0f) { v, _ -> offset.floatValue = v }
+                        dragOffset.animateTo(0f)
                     }
                     return available
                 }
@@ -287,7 +338,7 @@ fun DRefreshList(
             .clipToBounds()
             .nestedScroll(connection)
     ) {
-        val off = offset.floatValue
+        val off = dragOffset.value
 
         // —— 头部：只在下拉(off>0)时才绘制 ——
         // 位置计算：头部靠顶部对齐(TopCenter)，默认它的 y 从 0 开始（即紧贴顶部可见）。
