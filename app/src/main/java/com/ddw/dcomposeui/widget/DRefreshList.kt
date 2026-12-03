@@ -1,19 +1,19 @@
 package com.ddw.dcomposeui.widget
 
-import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.AnimationSpec
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.MutatePriority
-import androidx.compose.foundation.MutatorMutex
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -31,11 +31,16 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
@@ -55,15 +60,19 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.ddw.dcomposeui.theme.AppColors
 import com.ddw.dcomposeui.theme.AppComposeTheme
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
-import kotlin.math.abs
+import kotlinx.coroutines.withTimeoutOrNull
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.roundToInt
 import kotlin.math.sin
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 
 // ============================================================================
 // 整体原理（先看这里，后面代码就好懂了）
@@ -84,8 +93,17 @@ import java.util.Locale
 // 4) 触发后指示器要「保持」：不是我们自己维持，而是业务把 isRefreshing / isLoadingMore
 //      置 true，我们用 LaunchedEffect 监听：true 就把 offset 定在指示器高度；
 //      业务加载完置回 false，我们再用动画把 offset 收回 0。
-// 5) 上拉加载完成收回时：若只是把 offset 弹回 0，列表会整体「下移」回原位，把刚加载的
+//      从「触发回调」到「业务把状态置 true」之间有空窗期，用 pendingRefresh /
+//      pendingLoadMore 占位：空窗期内不响应手势，且带超时兜底（见下面 5）。
+// 5) 业务可能根本不接管本次触发（典型：上一次请求还在跑，业务直接 return）。
+//      此时 isRefreshing 永远不会变 true，若不处理指示器会永久停在指示器高度。
+//      所以 pending 期间最多等 PendingTakeoverTimeoutMs，超时就把指示器收回。
+// 6) 上拉加载完成收回时：若只是把 offset 弹回 0，列表会整体「下移」回原位，把刚加载的
 //      新数据顶出屏幕。所以收回的每一帧会同步滚动列表抵消这段位移，让新数据可见。
+// 7) 性能约定：offset 是 State，但「只允许在 Modifier.offset 的 lambda 和 derivedStateOf
+//      里读」。组合作用域里一旦直接读它，拖动期间每帧都会重组整个组件（连带 LazyColumn
+//      的 modifier 实例每帧都变、无法跳过重组）。按这个约定写，拖动全程只走布局阶段，
+//      零重组；只有「是否跨过阈值」这类布尔量跳变时才重组一小块文案。
 // ============================================================================
 
 /** 头/尾指示器的展示高度（刷新中/加载中时 offset 会停在这个高度）；参考 ClassicsHeader 取较舒展的 60dp 以容纳两行文案 */
@@ -101,39 +119,67 @@ private val MaxDrag = 100.dp
 private const val DragResistance = 0.5f
 
 /**
+ * 触发回调后等待业务接管（把 isRefreshing/isLoadingMore 置 true）的宽限期。
+ * 超时视为业务忽略了本次触发，收回指示器；即便业务在超时后才置 true，也会被 LaunchedEffect 重新拉出来，不会丢状态。
+ */
+private const val PendingTakeoverTimeoutMs = 600L
+
+/** 偏移量动画曲线：按 px 位移走固定时长，比 spring 的长尾更可控（长尾会让收回阶段多跑几十帧无效补偿滚动） */
+private val OffsetAnimSpec: AnimationSpec<Float> = tween(durationMillis = 250, easing = FastOutSlowInEasing)
+
+/**
  * 类描述：DRefreshList 的拖动偏移量持有者。
- * 用 Animatable 承载偏移值，并用 MutatorMutex 把「手势拖动」和「回弹/保持动画」串行化。
- * 之所以要串行化：刷新结束后的收回动画要跑一段时间，这期间用户可能再次拖动，
- * 若两者同时写同一个值，动画会逐帧覆盖手势写入的结果，表现为抖动或回跳。
- * 手势用 UserInput 优先级抢占，可直接取消正在跑的动画，保证「手指永远赢」。
+ * 偏移量本身是同步可写的 State：手势回调里「取消动画 + 写值」在同一行同步完成，
+ * 不经过协程调度。这一点是刻意的——高刷屏下手势回调可能在一帧内连续触发多次，
+ * 若写值是异步的（launch 后再 snapTo），后一次回调会读到还没落地的旧值，
+ * 算出的目标丢掉上一次的增量，表现为拖动丢位移、跟手发虚，甚至在快速反向滑动
+ * 越过 0 点时把正负方向判断错，让指示器卡在半空。
+ * 动画跑在一个记名 Job 里，手势用 Job.cancel() 同步抢占（cancel 后动画协程在下一个
+ * withFrameNanos 恢复点直接抛出，不会再写偏移量），保证「手指永远赢」。
  *
  * 创建人：吴冬冬
  *
  * 创建时间：2026/08/30 16:35
  */
 private class DragOffsetState {
-    private val animatable = Animatable(0f)
-    private val mutex = MutatorMutex()
+    private val offset = mutableFloatStateOf(0f)
 
-    /** 当前偏移量(px)：>0 头部露出，<0 尾部露出，=0 正常 */
-    val value: Float get() = animatable.value
+    /** 当前正在跑的偏移量动画，供手势/新动画同步抢占 */
+    private var animJob: Job? = null
 
-    /** 手势拖动写入，UserInput 优先级，会抢占并取消正在跑的动画 */
-    suspend fun snapTo(target: Float) {
-        mutex.mutate(MutatePriority.UserInput) { animatable.snapTo(target) }
+    /** 当前偏移量(px)：>0 头部露出，<0 尾部露出，=0 正常。只在 Modifier.offset / derivedStateOf 中读，详见文件头注释第 7 条 */
+    val value: Float get() = offset.floatValue
+
+    /** 手势同步写入：先取消正在跑的动画，再落值 */
+    fun dragTo(target: Float) {
+        animJob?.cancel()
+        animJob = null
+        offset.floatValue = target
     }
 
     /**
-     * 动画到目标偏移，普通优先级，可被手势抢占。
+     * 动画到目标偏移。会抢占上一个未结束的动画；自身也可被手势抢占（此时抛出取消异常，由调用方协程自然结束）。
      * @param onDelta 每帧的位移增量回调，供上拉加载收回时同步滚动列表抵消位移
      */
     suspend fun animateTo(target: Float, onDelta: ((Float) -> Unit)? = null) {
-        mutex.mutate {
-            var prev = animatable.value
-            animatable.animateTo(target) {
-                val delta = this.value - prev
-                prev = this.value
-                if (delta != 0f) onDelta?.invoke(delta)
+        coroutineScope {
+            val self = coroutineContext[Job]
+            animJob?.cancel()
+            animJob = self
+            try {
+                var prev = offset.floatValue
+                animate(
+                    initialValue = prev,
+                    targetValue = target,
+                    animationSpec = OffsetAnimSpec
+                ) { v, _ ->
+                    offset.floatValue = v
+                    val delta = v - prev
+                    prev = v
+                    if (delta != 0f) onDelta?.invoke(delta)
+                }
+            } finally {
+                if (animJob === self) animJob = null
             }
         }
     }
@@ -146,18 +192,14 @@ private class DragOffsetState {
  * 无任何 Android View 依赖。
  *
  * @param isRefreshing 是否正在刷新（业务侧控制；true 时保持头部指示器）
- * @param onRefresh 下拉刷新回调（内部需把 isRefreshing 置 true，加载完置 false）
- * @param onLoadMore 上拉加载回调（内部需把 isLoadingMore 置 true，加载完置 false）
- * @param modifier 外部布局修饰（一般 fillMaxSize/weight）
+ * @param onRefresh 下拉刷新回调（内部需把 isRefreshing 置 true，加载完置 false；若本次被业务忽略，指示器会在宽限期后自动收回）
+ * @param onLoadMore 上拉加载回调（约定同 onRefresh）
  * @param isLoadingMore 是否正在加载更多（true 时保持尾部指示器）
  * @param noMoreData 是否没有更多数据（列表底部常驻展示「没有更多数据了」，且不再响应上拉加载）
- * @param enableRefresh 是否允许下拉刷新
- * @param enableLoadMore 是否允许上拉加载
- * @param listState 列表滚动状态
- * @param contentPadding 列表内边距
- * @param verticalArrangement 列表纵向排列
- * @param isEmpty 是否为空数据（true 时展示空布局；仍保留下拉刷新能力）
- * @param emptyContent 自定义空布局（默认展示「暂无数据」，可传入自定义）
+ * @param enableRefresh 是否允许下拉刷新（运行时置 false 会把已露出的头部收回）
+ * @param enableLoadMore 是否允许上拉加载（运行时置 false 会把已露出的尾部收回）
+ * @param isEmpty 是否为空数据（展示空布局；仍保留下拉刷新能力，但会屏蔽上拉加载。注意此时 content 不会被执行）
+ * @param emptyContent 自定义空布局（默认「暂无数据」；首次加载中不展示，避免与刷新指示器同时出现）
  * @param content 列表内容（LazyListScope，调用方用 items 添加）
  */
 @Composable
@@ -185,14 +227,22 @@ fun DRefreshList(
 
     // 核心状态：拖动偏移量(px)。>0 头部，<0 尾部，=0 正常。
     val dragOffset = remember { DragOffsetState() }
-    // 手势回调不是挂起函数，写偏移量需要借协程转发
+    // onPreFling 里触发刷新后的「稳定到指示器高度」动画要放到这个 scope 跑，
+    // 不能直接在 onPreFling 里 await：它随后会被 LaunchedEffect(isRefreshing) 抢占取消，
+    // 取消异常会顺着 onPreFling 抛回 scrollable 的 fling 协程。
     val scope = rememberCoroutineScope()
 
-    // 上次刷新完成时间(毫秒)：初始为组件创建时刻；每次刷新结束时更新，供头部「上次更新」展示
-    val lastRefreshTime = remember { mutableLongStateOf(System.currentTimeMillis()) }
-    // 头部「上次更新 MM-dd HH:mm」文案(仅在时间变化时重新格式化)
+    // 已触发回调、业务状态还没回传的空窗期标记。期间不响应手势，否则用户能在触发瞬间把指示器推回去
+    val pendingRefresh = remember { mutableStateOf(false) }
+    val pendingLoadMore = remember { mutableStateOf(false) }
+
+    // 上次刷新完成时间(毫秒)，0 表示本次会话还没刷新过
+    val lastRefreshTime = remember { mutableLongStateOf(0L) }
+    // SimpleDateFormat 复用一个实例（只在主线程的组合中使用，不存在线程安全问题）
+    val timeFormat = remember { SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()) }
     val lastUpdateText = remember(lastRefreshTime.longValue) {
-        "上次更新 " + SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(lastRefreshTime.longValue))
+        val time = lastRefreshTime.longValue
+        if (time <= 0L) "暂无更新记录" else "上次更新 " + timeFormat.format(Date(time))
     }
 
     // connection 是 remember 出来的「长期对象」，跨重组复用；
@@ -205,6 +255,16 @@ fun DRefreshList(
     val curNoMore by rememberUpdatedState(noMoreData)
     val curEnableRefresh by rememberUpdatedState(enableRefresh)
     val curEnableLoadMore by rememberUpdatedState(enableLoadMore)
+    val curIsEmpty by rememberUpdatedState(isEmpty)
+
+    // 「是否已拖过阈值」单独做成 derivedState：只有布尔量跳变时才重组头/尾那一小块文案，
+    // 拖动过程中的其余每一帧都不触发重组
+    val headerReleaseReady = remember(dragOffset, triggerPx) {
+        derivedStateOf { dragOffset.value >= triggerPx }
+    }
+    val footerReleaseReady = remember(dragOffset, triggerPx) {
+        derivedStateOf { -dragOffset.value >= triggerPx }
+    }
 
     // 监听「刷新状态」：开始刷新→把头部稳定在指示器高度；刷新结束→动画收回 0。
     // 刷新开始时无条件回到 indicatorPx：手指可能拖到比指示器更远的位置(如 80px)就松手，
@@ -227,10 +287,45 @@ fun DRefreshList(
             // 刚加载出来的新数据仍停在屏幕外下方，用户会误以为没有更多数据。
             // 处理：回弹的每一帧让列表同步「向后滚动」相同距离，抵消这段下移，
             // 从而把新内容顶上来显示，明确告诉用户「后面还有数据」。
+            // 这里 delta 为正（offset 从 -indicatorPx 回到 0），而 ScrollScope.scrollBy 正值
+            // 表示内容上移（与 dispatchRawDelta 的符号约定相反），方向正好抵消。
+            // 若新数据不足这段距离，scrollBy 滚到底自动停住，不会异常。
             listState.scroll {
                 dragOffset.animateTo(0f) { delta -> scrollBy(delta) }
             }
         }
+    }
+
+    // 触发回调后的兜底：等业务把状态置 true 接管指示器，超时就收回（业务可能因并发校验直接忽略本次触发）。
+    // 注意顺序：必须先把指示器收回再清 pending 标记。清标记会让下面的 snapshotFlow 再发射一次，
+    // collectLatest 随即取消当前块，若收回动画排在后面就会被这次取消打断，偏移量停在半路。
+    LaunchedEffect(dragOffset) {
+        snapshotFlow { pendingRefresh.value }.collectLatest { pending ->
+            if (!pending) return@collectLatest
+            val taken = withTimeoutOrNull(PendingTakeoverTimeoutMs) {
+                snapshotFlow { curRefreshing }.first { it }
+            } != null
+            if (!taken && dragOffset.value > 0f) dragOffset.animateTo(0f)
+            pendingRefresh.value = false
+        }
+    }
+    LaunchedEffect(dragOffset) {
+        snapshotFlow { pendingLoadMore.value }.collectLatest { pending ->
+            if (!pending) return@collectLatest
+            val taken = withTimeoutOrNull(PendingTakeoverTimeoutMs) {
+                snapshotFlow { curLoadingMore }.first { it }
+            } != null
+            if (!taken && dragOffset.value < 0f) dragOffset.animateTo(0f)
+            pendingLoadMore.value = false
+        }
+    }
+
+    // 运行时关掉刷新/加载能力时，把已经露出的指示器收回，避免它留在屏幕上却不再有任何响应
+    LaunchedEffect(enableRefresh) {
+        if (!enableRefresh && dragOffset.value > 0f) dragOffset.animateTo(0f)
+    }
+    LaunchedEffect(enableLoadMore) {
+        if (!enableLoadMore && dragOffset.value < 0f) dragOffset.animateTo(0f)
     }
 
     // 自定义嵌套滚动连接：拦截列表越界后的滚动，用来驱动 offset。
@@ -238,6 +333,10 @@ fun DRefreshList(
     // 不重建的话闭包里会一直用旧的阈值算触发条件。
     val connection = remember(dragOffset, scope, indicatorPx, triggerPx, maxDragPx) {
         object : NestedScrollConnection {
+
+            /** 指示器是否正由状态维持（进行中或等待业务接管），此时手势不得改动偏移量 */
+            private val isHeld: Boolean
+                get() = curRefreshing || curLoadingMore || pendingRefresh.value || pendingLoadMore.value
 
             /**
              * 把手指位移按阻尼换算成目标偏移并夹取范围，只声明消费「真正生效」的那部分。
@@ -250,9 +349,10 @@ fun DRefreshList(
                 val cur = dragOffset.value
                 val target = (cur + dy * resistance).coerceIn(min, max)
                 val applied = target - cur
-                // 不足半像素视为无效，省掉一次协程调度
-                if (abs(applied) < 0.5f) return Offset.Zero
-                scope.launch { dragOffset.snapTo(target) }
+                // 已到边界，一点都吃不下，交还外层
+                if (applied == 0f) return Offset.Zero
+                // 同步落值：下一次回调(可能就在同一帧)读到的就是最新偏移量，不会丢增量
+                dragOffset.dragTo(target)
                 // 换算回「手指位移」口径再上报，口径要和入参 dy 一致
                 return Offset(0f, applied / resistance)
             }
@@ -265,14 +365,16 @@ fun DRefreshList(
             override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
                 // 只处理手指拖动，惯性/程序滚动不处理
                 if (source != NestedScrollSource.UserInput) return Offset.Zero
+                // 指示器正被维持：不许收回，列表照常滚动
+                if (isHeld) return Offset.Zero
                 val dy = available.y
                 val cur = dragOffset.value
-                // 头部已露出(cur>0) 且手指向上(dy<0)：先把头部往回收（收到 0 为止），刷新中不收
-                if (cur > 0f && dy < 0f && !curRefreshing) {
+                // 头部已露出(cur>0) 且手指向上(dy<0)：先把头部往回收（收到 0 为止）
+                if (cur > 0f && dy < 0f) {
                     return applyDrag(dy, 0f, maxDragPx, 1f)
                 }
-                // 尾部已露出(cur<0) 且手指向下(dy>0)：先把尾部往回收，加载中不收
-                if (cur < 0f && dy > 0f && !curLoadingMore) {
+                // 尾部已露出(cur<0) 且手指向下(dy>0)：先把尾部往回收
+                if (cur < 0f && dy > 0f) {
                     return applyDrag(dy, -maxDragPx, 0f, 1f)
                 }
                 return Offset.Zero // 其余情况不消费，交给列表正常滚动
@@ -284,44 +386,49 @@ fun DRefreshList(
              */
             override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
                 if (source != NestedScrollSource.UserInput) return Offset.Zero
-                // 正在刷新/加载时不允许再拖
-                if (curRefreshing || curLoadingMore) return Offset.Zero
+                if (isHeld) return Offset.Zero
                 val dy = available.y
                 // 到顶后继续下拉(dy>0)：拉出头部
                 if (dy > 0f && curEnableRefresh) {
                     return applyDrag(dy, 0f, maxDragPx, DragResistance)
                 }
-                // 到底后继续上拉(dy<0)：拉出尾部；没有更多数据时不再响应上拉(底部已常驻提示)
-                if (dy < 0f && curEnableLoadMore && !curNoMore) {
+                // 到底后继续上拉(dy<0)：拉出尾部。
+                // 空数据态要屏蔽：空列表用一个撑满视口的 item 占位，手势照样会冒泡到这里，
+                // 放开就会在没有第一页数据的情况下去请求第二页。
+                if (dy < 0f && curEnableLoadMore && !curNoMore && !curIsEmpty) {
                     return applyDrag(dy, -maxDragPx, 0f, DragResistance)
                 }
                 return Offset.Zero
             }
 
             /**
-             * 松手时（惯性滑动开始前）被调用，是挂起函数。这里做「释放判定」：
-             *   头部拉过阈值 → 触发 onRefresh，并先把偏移稳定到指示器高度
-             *   尾部拉过阈值 → 触发 onLoadMore，同上
-             *   没过阈值   → 用动画把 offset 弹回 0
-             * 触发后仍主动收到指示器高度：业务若没及时把 isRefreshing 置 true，
-             * 偏移量也不会僵在手指松开的任意位置。
+             * 松手时（惯性滑动开始前）被调用。这里做「释放判定」：
+             *   头部拉过阈值 → 触发 onRefresh；尾部拉过阈值 → 触发 onLoadMore；都先把偏移稳定到指示器高度
+             *   没过阈值    → 用动画把 offset 弹回 0
              * 只要当前有拖动偏移，就返回 available（把这段惯性速度「吃掉」），避免列表接着甩动。
              */
             override suspend fun onPreFling(available: Velocity): Velocity {
+                // 指示器正被维持时直接放手：偏移量归 LaunchedEffect 管，这里一碰就会把
+                // 还在刷新/加载中的指示器提前收回去，而 LaunchedEffect 的 key 没变不会再拉回来。
+                // 不消费速度(返回 Zero)，让列表在刷新期间保留正常的惯性滑动。
+                if (isHeld) return Velocity.Zero
                 val cur = dragOffset.value
                 if (cur > 0f) {
-                    if (cur >= triggerPx && curEnableRefresh && !curRefreshing) {
+                    if (cur >= triggerPx && curEnableRefresh) {
+                        // 先占位再回调：业务置 true 之前的这段空窗期里手势不能再动偏移量
+                        pendingRefresh.value = true
                         curOnRefresh()
-                        dragOffset.animateTo(indicatorPx)
+                        scope.launch { dragOffset.animateTo(indicatorPx) }
                     } else {
                         dragOffset.animateTo(0f) // 没过阈值，弹回
                     }
                     return available
                 }
                 if (cur < 0f) {
-                    if (-cur >= triggerPx && curEnableLoadMore && !curNoMore && !curLoadingMore) {
+                    if (-cur >= triggerPx && curEnableLoadMore && !curNoMore && !curIsEmpty) {
+                        pendingLoadMore.value = true
                         curOnLoadMore()
-                        dragOffset.animateTo(-indicatorPx)
+                        scope.launch { dragOffset.animateTo(-indicatorPx) }
                     } else {
                         dragOffset.animateTo(0f)
                     }
@@ -338,50 +445,38 @@ fun DRefreshList(
             .clipToBounds()
             .nestedScroll(connection)
     ) {
-        val off = dragOffset.value
-
-        // —— 头部：只在下拉(off>0)时才绘制 ——
-        // 位置计算：头部靠顶部对齐(TopCenter)，默认它的 y 从 0 开始（即紧贴顶部可见）。
-        // 我们希望「没拉时藏在屏幕上方」，所以整体上移一个指示器高度：y = off - indicatorPx。
-        //   off=0        → y=-indicatorPx（正好完全藏在上方看不见）
-        //   off=indicator→ y=0（完全露出）
-        if (off > 0f) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .fillMaxWidth()
-                    .height(IndicatorHeight)
-                    .offset { IntOffset(0, (off - indicatorPx).roundToInt()) },
-                contentAlignment = Alignment.Center
-            ) {
-                RefreshHeaderContent(
-                    refreshing = isRefreshing,
-                    releaseReady = off >= triggerPx,
-                    lastUpdateText = lastUpdateText
-                )
-            }
+        // 头/尾常驻组合，靠位移移出可视区（偏移量只在下面的 offset lambda 里读，拖动期间不重组）。
+        // 头部靠顶部对齐(TopCenter)，默认它的 y 从 0 开始（即紧贴顶部可见），
+        // 整体上移一个指示器高度后：offset=0 → 完全藏在上方；offset=indicator → 完全露出。
+        Box(
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .fillMaxWidth()
+                .height(IndicatorHeight)
+                .offset { IntOffset(0, (dragOffset.value - indicatorPx).roundToInt()) },
+            contentAlignment = Alignment.Center
+        ) {
+            RefreshHeaderContent(
+                refreshing = isRefreshing,
+                releaseReady = headerReleaseReady,
+                lastUpdateText = lastUpdateText
+            )
         }
 
-        // —— 尾部：只在上拉(off<0)时才绘制 ——
-        // 尾部靠底部对齐(BottomCenter)，默认紧贴底部可见。我们希望「没拉时藏在屏幕下方」，
-        // 所以整体下移一个指示器高度：y = indicatorPx + off（off 为负，会把它往上顶回来）。
-        //   off=0            → y=indicatorPx（藏在下方看不见）
-        //   off=-indicator   → y=0（完全露出）
-        if (off < 0f) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-                    .height(IndicatorHeight)
-                    .offset { IntOffset(0, (indicatorPx + off).roundToInt()) },
-                contentAlignment = Alignment.Center
-            ) {
-                LoadFooterContent(
-                    loading = isLoadingMore,
-                    releaseReady = -off >= triggerPx,
-                    noMore = noMoreData
-                )
-            }
+        // 尾部靠底部对齐(BottomCenter)，默认紧贴底部可见，整体下移一个指示器高度后：
+        // offset=0 → 藏在下方；offset=-indicator → 完全露出。
+        Box(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .height(IndicatorHeight)
+                .offset { IntOffset(0, (indicatorPx + dragOffset.value).roundToInt()) },
+            contentAlignment = Alignment.Center
+        ) {
+            LoadFooterContent(
+                loading = isLoadingMore,
+                releaseReady = footerReleaseReady
+            )
         }
 
         // —— 列表内容：整体跟随 offset 位移，营造「被一起拖动」的感觉 ——
@@ -390,7 +485,7 @@ fun DRefreshList(
             state = listState,
             modifier = Modifier
                 .fillMaxSize()
-                .offset { IntOffset(0, off.roundToInt()) },
+                .offset { IntOffset(0, dragOffset.value.roundToInt()) },
             contentPadding = contentPadding,
             verticalArrangement = verticalArrangement
         ) {
@@ -402,7 +497,8 @@ fun DRefreshList(
                         modifier = Modifier.fillParentMaxSize(),
                         contentAlignment = Alignment.Center
                     ) {
-                        emptyContent()
+                        // 首次加载（无数据且正在刷新）不出空态文案，避免「暂无数据」和刷新指示器同时出现
+                        if (!isRefreshing) emptyContent()
                     }
                 }
             } else {
@@ -438,12 +534,17 @@ private fun DefaultListEmpty() {
  * 下拉中(箭头朝下) / 释放态(箭头朝上) / 刷新中(转圈)。
  * 布局仿 ClassicsHeader：左侧图标 + 右侧两行文案（状态文案在上、上次更新时间在下）。
  *
- * @param refreshing 是否刷新中
- * @param releaseReady 是否已拖过阈值（松手即触发）
+ * @param releaseReady 是否已拖过阈值（松手即触发）。传 State 而不是 Boolean，
+ * 是为了把订阅点收在本函数内部，拖动时只有这一小块在阈值跳变的那一帧重组
  * @param lastUpdateText 上次更新时间文案（如「上次更新 07-14 10:30」）
  */
 @Composable
-private fun RefreshHeaderContent(refreshing: Boolean, releaseReady: Boolean, lastUpdateText: String) {
+private fun RefreshHeaderContent(
+    refreshing: Boolean,
+    releaseReady: State<Boolean>,
+    lastUpdateText: String
+) {
+    val ready by releaseReady
     // 仿 SmartRefresh ClassicsHeader：左侧图标 + 右侧一列两行（标题在上、上次更新时间在下），整体水平居中
     Row(horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
         if (refreshing) {
@@ -455,16 +556,15 @@ private fun RefreshHeaderContent(refreshing: Boolean, releaseReady: Boolean, las
                 color = AppColors.BasicTwo,
                 modifier = Modifier
                     .size(20.dp)
-                    .rotate(if (releaseReady) 180f else 0f)
+                    .rotate(if (ready) 180f else 0f)
             )
         }
         Spacer(Modifier.width(12.dp))
-        // 右侧两行：上为当前状态文案(标题)，下为上次更新时间
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Text(
                 text = when {
                     refreshing -> "正在刷新..."
-                    releaseReady -> "释放立即刷新"
+                    ready -> "释放立即刷新"
                     else -> "下拉可以刷新"
                 },
                 color = AppColors.BasicTwo,
@@ -481,41 +581,35 @@ private fun RefreshHeaderContent(refreshing: Boolean, releaseReady: Boolean, las
 }
 
 /**
- * 组件描述：上拉加载尾部内容。
- * 加载中(转圈) / 上拉中(箭头朝上) / 释放态(箭头朝下)；
- * noMore 为兜底态（正常由列表底部常驻项展示「没有更多数据了」，此处一般不会触发）。
+ * 组件描述：上拉加载尾部内容。加载中(转圈) / 上拉中(箭头朝上) / 释放态(箭头朝下)。
+ * 这里不做「没有更多数据」态：该文案由列表底部常驻项负责，尾部再出一份会在「加载完这页刚好没有更多」
+ * 的收回瞬间同屏重复展示。
  *
- * @param loading 是否加载中
- * @param releaseReady 是否已拖过阈值（松手即触发）
- * @param noMore 是否没有更多数据（兜底展示）
+ * @param releaseReady 是否已拖过阈值（松手即触发），传 State 的原因同头部
  */
 @Composable
-private fun LoadFooterContent(loading: Boolean, releaseReady: Boolean, noMore: Boolean) {
+private fun LoadFooterContent(loading: Boolean, releaseReady: State<Boolean>) {
+    val ready by releaseReady
     // 仿 SmartRefresh ClassicsFooter：图标 + 单行文案、水平居中；配色/字号/图标尺寸与头部保持一致
     Row(horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
-        when {
-            // 终态弱提示：用中灰(BasicThree)，不喧宾夺主
-            noMore -> Text(text = "没有更多数据了", color = AppColors.BasicThree, fontSize = 15.sp)
-            loading -> {
-                SmartProgressIndicator(color = AppColors.BasicTwo, modifier = Modifier.size(20.dp))
-                Spacer(Modifier.width(12.dp))
-                Text(text = "正在加载...", color = AppColors.BasicTwo, fontSize = 15.sp)
-            }
-            else -> {
-                // 箭头：上拉时朝上(180°)，拖过阈值时旋转到朝下(0°)
-                SmartArrow(
-                    color = AppColors.BasicTwo,
-                    modifier = Modifier
-                        .size(20.dp)
-                        .rotate(if (releaseReady) 0f else 180f)
-                )
-                Spacer(Modifier.width(12.dp))
-                Text(
-                    text = if (releaseReady) "释放立即加载" else "上拉加载更多",
-                    color = AppColors.BasicTwo,
-                    fontSize = 15.sp
-                )
-            }
+        if (loading) {
+            SmartProgressIndicator(color = AppColors.BasicTwo, modifier = Modifier.size(20.dp))
+            Spacer(Modifier.width(12.dp))
+            Text(text = "正在加载...", color = AppColors.BasicTwo, fontSize = 15.sp)
+        } else {
+            // 箭头：上拉时朝上(180°)，拖过阈值时旋转到朝下(0°)
+            SmartArrow(
+                color = AppColors.BasicTwo,
+                modifier = Modifier
+                    .size(20.dp)
+                    .rotate(if (ready) 0f else 180f)
+            )
+            Spacer(Modifier.width(12.dp))
+            Text(
+                text = if (ready) "释放立即加载" else "上拉加载更多",
+                color = AppColors.BasicTwo,
+                fontSize = 15.sp
+            )
         }
     }
 }
@@ -523,27 +617,26 @@ private fun LoadFooterContent(loading: Boolean, releaseReady: Boolean, noMore: B
 /**
  * 组件描述：仿 SmartRefresh ArrowDrawable 的箭头，用 Canvas 复刻，保证与项目其它下拉刷新箭头样式一致。
  * 默认绘制「朝下」的粗箭头（竖杆 + V 形头），朝向由外部 Modifier.rotate 控制（0°朝下 / 180°朝上）。
- * @param color 箭头填充色
- * @param modifier 尺寸/旋转等修饰
  */
 @Composable
 private fun SmartArrow(color: Color, modifier: Modifier = Modifier) {
     Canvas(modifier = modifier) {
         val w = size.width
         val h = size.height
-        val lineWidth = w * 30f / 225f            // 杆宽：宽度的 30/225（与原 Drawable 比例一致）
-        val vector1 = lineWidth * 0.70710678f     // lineWidth * sin(45°)
-        val vector2 = lineWidth / 0.70710678f     // lineWidth / sin(45°)
+        val lineWidth = w * 30f / 225f            // 杆宽与 45° 斜边补偿，比例取自原 Drawable
+        val vector1 = lineWidth * 0.70710678f
+        val vector2 = lineWidth / 0.70710678f
+        // 从箭尖出发沿「左翼 → 竖杆 → 右翼」一圈闭合
         val path = Path().apply {
-            moveTo(w / 2f, h)                                              // 箭头尖（底部中点）
-            lineTo(0f, h / 2f)                                            // 左翼外缘
-            lineTo(vector1, h / 2f - vector1)                            // 左翼内缘
-            lineTo(w / 2f - lineWidth / 2f, h - vector2 - lineWidth / 2f) // 左侧杆脚
-            lineTo(w / 2f - lineWidth / 2f, 0f)                          // 竖杆左上
-            lineTo(w / 2f + lineWidth / 2f, 0f)                          // 竖杆右上
-            lineTo(w / 2f + lineWidth / 2f, h - vector2 - lineWidth / 2f) // 右侧杆脚
-            lineTo(w - vector1, h / 2f - vector1)                        // 右翼内缘
-            lineTo(w, h / 2f)                                            // 右翼外缘
+            moveTo(w / 2f, h)
+            lineTo(0f, h / 2f)
+            lineTo(vector1, h / 2f - vector1)
+            lineTo(w / 2f - lineWidth / 2f, h - vector2 - lineWidth / 2f)
+            lineTo(w / 2f - lineWidth / 2f, 0f)
+            lineTo(w / 2f + lineWidth / 2f, 0f)
+            lineTo(w / 2f + lineWidth / 2f, h - vector2 - lineWidth / 2f)
+            lineTo(w - vector1, h / 2f - vector1)
+            lineTo(w, h / 2f)
             close()
         }
         drawPath(path = path, color = color)
@@ -553,8 +646,6 @@ private fun SmartArrow(color: Color, modifier: Modifier = Modifier) {
 /**
  * 组件描述：仿 SmartRefresh ProgressDrawable 的加载指示器，用 Canvas 复刻。
  * 12 段「胶囊条」环形排布、透明度递增，整体按 30° 步进旋转，形成 iOS 风格的转圈效果。
- * @param color 指示器基础色（各段在此基础上叠加不同透明度）
- * @param modifier 尺寸等修饰
  */
 @Composable
 private fun SmartProgressIndicator(color: Color, modifier: Modifier = Modifier) {
@@ -574,8 +665,9 @@ private fun SmartProgressIndicator(color: Color, modifier: Modifier = Modifier) 
         val r = max(1f, w / 22f)          // 胶囊粗细的一半 / 端头半径（与原 Drawable 比例一致）
         val cx = w / 2f
         val cy = size.height / 2f
-        val rInner = cx - 5 * r           // 胶囊内端到圆心的距离
-        val rOuter = cx - r               // 胶囊外端到圆心的距离
+        // 尺寸被压到极小时 rInner 会算成负数，胶囊会穿过圆心翻到对侧，这里兜底夹到 0
+        val rInner = (cx - 5 * r).coerceAtLeast(0f)
+        val rOuter = (cx - r).coerceAtLeast(rInner)
         val baseDeg = (step.toInt() % 12) * 30    // 当前整体旋转角（30° 步进）
         for (i in 0 until 12) {
             // 第 i 段透明度：(i+5)*17，最大截断到 255（与原 Drawable 一致），形成渐隐拖尾
